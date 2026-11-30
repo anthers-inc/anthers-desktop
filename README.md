@@ -124,6 +124,12 @@ the `anthers://` scheme. **PKCE** binds the two halves — the verifier never le
 process, so another local app that hijacks the scheme and steals a callback code cannot
 redeem it. The token is independently revocable from Settings → Devices on anthers.org.
 
+**The same handoff carries a publishing grant.** A creator whose ATProto permission lapsed
+opens the authorize page with `purpose=publish`; the app binds the enrollment to its own account
+when it starts it, the page starts the grant for that account, and the browser supplies only the
+identity server's consent. The callback mints the code the app redeems, and the app stays signed
+in and re-reads its publishing state without reloading the window.
+
 The webview learns all of this from an `initialization_script` that defines
 `globalThis.__ANTHERS_DESKTOP__` before any app JS — the seam `apiFetch()` in
 `@anthers/web-shared` already reads.

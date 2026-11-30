@@ -28,7 +28,9 @@
 //! page in the system browser, the person confirms there, and a one-time code comes back
 //! over the `anthers://` scheme. PKCE binds the two halves — the verifier never leaves
 //! this process, so another local app that hijacks the scheme and steals a callback code
-//! cannot redeem it.
+//! cannot redeem it. The same handoff carries a publishing grant: `begin_sign_in` takes a
+//! purpose, and `purpose=publish` asks the authorize page for the account the app already
+//! holds; the callback mints the same one-time code, and `await_sign_in` redeems it.
 //!
 //! ## How the webview learns any of this
 //!
@@ -83,11 +85,18 @@ fn web_base_url() -> String {
 		})
 }
 
-/// The PKCE verifier for the enrolment currently in flight. Never leaves this process
-/// — that is precisely what makes a stolen callback code useless. One sign-in is in
-/// flight at a time, and starting another simply replaces it.
+/// One enrolment in flight: the PKCE verifier that redeems its code, and the challenge the
+/// server and the browser page know it by. The verifier never leaves this process — that is
+/// precisely what makes a stolen callback code useless. One handoff is in flight at a time,
+/// and starting another simply replaces it.
+#[derive(Clone)]
+struct Pending {
+	verifier: String,
+	challenge: String,
+}
+
 #[derive(Default)]
-struct PendingVerifier(Mutex<Option<String>>);
+struct PendingEnrollment(Mutex<Option<Pending>>);
 
 /// A callback code that arrived before the webview was listening (cold start, or the
 /// link that launched the app). The webview pulls it once on boot.
@@ -109,11 +118,25 @@ struct SessionState {
 async fn post_json(
 	url: &str,
 	body: &serde_json::Value,
+	token: Option<&str>,
 ) -> Result<tauri_plugin_http::reqwest::Response, String> {
-	tauri_plugin_http::reqwest::Client::new()
+	let mut request = tauri_plugin_http::reqwest::Client::new()
 		.post(url)
-		.header("Content-Type", "application/json")
+		.header("Content-Type", "application/json");
+	if let Some(token) = token {
+		request = request.header("Authorization", format!("Bearer {token}"));
+	}
+	request
 		.body(body.to_string())
+		.send()
+		.await
+		.map_err(|e| format!("Could not reach Anthers: {e}"))
+}
+
+/// GET a URL using the same bundled reqwest client, for the enrollment poll.
+async fn get_json(url: &str) -> Result<tauri_plugin_http::reqwest::Response, String> {
+	tauri_plugin_http::reqwest::Client::new()
+		.get(url)
 		.send()
 		.await
 		.map_err(|e| format!("Could not reach Anthers: {e}"))
@@ -193,30 +216,65 @@ fn session_state(store: tauri::State<'_, TokenStore>) -> SessionState {
 
 /// Open an enrolment: mint a PKCE verifier and register its challenge with the API.
 /// Returns the challenge; the verifier stays in `pending`.
-async fn enroll(pending: &PendingVerifier, label: &str) -> Result<String, String> {
+async fn enroll(
+	pending: &PendingEnrollment,
+	label: &str,
+	purpose: &str,
+	token: Option<&str>,
+) -> Result<String, String> {
 	let verifier = random_hex();
 	let challenge = sha256_hex(&verifier);
 
 	let base = api_base_url();
 	let res = post_json(
 		&format!("{base}/api/auth/desktop/start"),
-		&serde_json::json!({ "challenge": challenge, "label": label }),
+		&serde_json::json!({ "challenge": challenge, "label": label, "purpose": purpose }),
+		token,
 	)
 	.await?;
 	if !res.status().is_success() {
 		return Err(format!(
-			"Anthers refused the sign-in request ({})",
+			"Anthers refused the request ({})",
 			res.status()
 		));
 	}
 
-	// Only store the verifier once the server has accepted its challenge, so a failed
+	// Only store the enrolment once the server has accepted its challenge, so a failed
 	// start can't leave a stale verifier that a later callback would try to use.
 	if let Ok(mut slot) = pending.0.lock() {
-		*slot = Some(verifier);
+		*slot = Some(Pending {
+			verifier,
+			challenge: challenge.clone(),
+		});
 	}
 
 	Ok(challenge)
+}
+
+/// The authorize page URL for one handoff.
+///
+/// `purpose` is `login` for the sign-in this page was built for and `publish` for the grant
+/// that reuses it. The handle rides along for the sign-in flow's own field; a publishing
+/// grant takes its account from the enrollment the app bound at start, never from the URL.
+fn authorize_url(
+	web_base: &str,
+	challenge: &str,
+	handle: &str,
+	purpose: &str,
+) -> Result<String, String> {
+	let mut url = Url::parse(&format!("{web_base}/desktop/authorize"))
+		.map_err(|e| format!("Could not open your browser: {e}"))?;
+	{
+		let mut query = url.query_pairs_mut();
+		query.append_pair("challenge", challenge);
+		if !handle.is_empty() {
+			query.append_pair("handle", handle);
+		}
+		if purpose == "publish" {
+			query.append_pair("purpose", "publish");
+		}
+	}
+	Ok(url.to_string())
 }
 
 /// Begin the browser handoff: enrol, then open the authorize page in the system
@@ -226,40 +284,62 @@ async fn enroll(pending: &PendingVerifier, label: &str) -> Result<String, String
 /// machine with no default browser handler, "click here" is otherwise a dead end.
 #[tauri::command]
 async fn begin_sign_in(
-	pending: tauri::State<'_, PendingVerifier>,
+	pending: tauri::State<'_, PendingEnrollment>,
+	store: tauri::State<'_, TokenStore>,
+	handle: String,
 	label: String,
+	purpose: Option<String>,
 ) -> Result<String, String> {
-	let challenge = enroll(&pending, &label).await?;
+	let purpose = purpose.unwrap_or_else(|| "login".into());
+	if purpose != "login" && purpose != "publish" {
+		return Err("Unknown sign-in purpose.".into());
+	}
+	// A publishing grant is bound to the account this app is signed in as; the start call
+	// carries the session so the server can bind it. A sign-in has no session yet.
+	let token = if purpose == "publish" {
+		Some(
+			store
+				.load()
+				.ok_or("Sign in before giving the permission.")?,
+		)
+	} else {
+		None
+	};
+	let challenge = enroll(&pending, &label, &purpose, token.as_deref()).await?;
 
 	// The authorize page is served by the consumer SPA, not the API — see web_base_url().
-	let url = format!("{}/desktop/authorize?challenge={challenge}", web_base_url());
+	let url = authorize_url(&web_base_url(), &challenge, &handle, &purpose)?;
 	tauri_plugin_opener::open_url(&url, None::<&str>)
 		.map_err(|e| format!("Could not open your browser: {e}"))?;
 	Ok(url)
 }
 
-/// Redeem a code for the session token, and persist it. Consumes the enrolment's
-/// verifier: a code is single-use, and so is the enrolment behind it.
-async fn redeem_and_store(
-	pending: &PendingVerifier,
-	store: &TokenStore,
-	code: String,
-) -> Result<SignInResult, String> {
-	let verifier = pending
+/// Take the in-flight enrolment, if there is one. The verifier goes with it: a code is
+/// single-use, and so is the enrolment behind it.
+fn take_pending(pending: &PendingEnrollment) -> Result<Pending, String> {
+	pending
 		.0
 		.lock()
 		.ok()
 		.and_then(|mut slot| slot.take())
-		.ok_or("This sign-in didn't start here. Try signing in again.")?;
+		.ok_or_else(|| "This request didn't start here. Try again from the app.".to_string())
+}
 
+/// Redeem a code with the verifier of the enrolment that minted it, and persist the session.
+async fn exchange_code(
+	store: &TokenStore,
+	code: String,
+	verifier: String,
+) -> Result<SignInResult, String> {
 	let base = api_base_url();
 	let res = post_json(
 		&format!("{base}/api/auth/desktop/exchange"),
 		&serde_json::json!({ "code": code, "verifier": verifier }),
+		None,
 	)
 	.await?;
 	if !res.status().is_success() {
-		return Err("That sign-in link is no longer valid. Try again.".into());
+		return Err("That approval is no longer valid. Try again.".into());
 	}
 
 	let text = res
@@ -283,11 +363,80 @@ async fn redeem_and_store(
 /// The browser handoff's step 4: the callback code that arrived over `anthers://`.
 #[tauri::command]
 async fn complete_sign_in(
-	pending: tauri::State<'_, PendingVerifier>,
+	pending: tauri::State<'_, PendingEnrollment>,
 	store: tauri::State<'_, TokenStore>,
 	code: String,
 ) -> Result<SignInResult, String> {
-	redeem_and_store(&pending, &store, code).await
+	let enrolment = take_pending(&pending)?;
+	exchange_code(&store, code, enrolment.verifier).await
+}
+
+/// Wait for the enrollment to be approved, then redeem it.
+///
+/// 🚨 **The server is asked, rather than waited on.** The callback code can arrive over
+/// `anthers://` when it lands, but a machine with no handler, a window in the background or a
+/// browser that never hands off leaves the app waiting. Polling the challenge this app itself
+/// registered makes the browser only the place the consent is given.
+#[tauri::command]
+async fn await_sign_in(
+	pending: tauri::State<'_, PendingEnrollment>,
+	store: tauri::State<'_, TokenStore>,
+	pending_code: tauri::State<'_, PendingCode>,
+) -> Result<SignInResult, String> {
+	let enrolment = pending
+		.0
+		.lock()
+		.ok()
+		.and_then(|slot| slot.clone())
+		.ok_or("This request didn't start here. Try again from the app.")?;
+	let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10 * 60);
+	loop {
+		if std::time::Instant::now() >= deadline {
+			return Err("That took too long. Start it again from the app.".into());
+		}
+		match get_json(&format!(
+			"{}/api/auth/desktop/poll/{}",
+			api_base_url(),
+			enrolment.challenge
+		))
+		.await
+		{
+			// 202: the browser leg has not been approved yet. Anything else is an answer.
+			Ok(res) if res.status().as_u16() == 202 => {}
+			Ok(res) if res.status().is_success() => {
+				let text = res
+					.text()
+					.await
+					.map_err(|e| format!("Unexpected reply from Anthers: {e}"))?;
+				let body: serde_json::Value = serde_json::from_str(&text)
+					.map_err(|e| format!("Unexpected reply from Anthers: {e}"))?;
+				if let Some(code) = body.get("code").and_then(|code| code.as_str()) {
+					let result =
+						exchange_code(&store, code.to_string(), enrolment.verifier.clone()).await?;
+					if let Ok(mut slot) = pending.0.lock() {
+						*slot = None;
+					}
+					// The link that opened the app carried the same code; it is spent now, and
+					// leaving it for a later sign-in screen would present a dead one.
+					if let Ok(mut slot) = pending_code.0.lock() {
+						*slot = None;
+					}
+					return Ok(result);
+				}
+			}
+			// A challenge the server no longer holds: it expired, or another path redeemed it.
+			Ok(_) => return Err("That approval expired. Start it again from the app.".into()),
+			// A network blip is not an answer; keep asking until the deadline.
+			Err(_) => {}
+		}
+		tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+	}
+}
+
+/// Whether an enrollment is still waiting, so a launch can resume waiting for it.
+#[tauri::command]
+fn has_pending_sign_in(pending: tauri::State<'_, PendingEnrollment>) -> bool {
+	pending.0.lock().map(|slot| slot.is_some()).unwrap_or(false)
 }
 
 #[derive(Serialize)]
@@ -371,7 +520,7 @@ fn main() {
 		// The whole-app updater: release builds check the channel and apply at restart.
 		.plugin(tauri_plugin_updater::Builder::new().build())
 		.manage(store)
-		.manage(PendingVerifier::default())
+		.manage(PendingEnrollment::default())
 		.manage(PendingCode::default())
 		.setup(move |app| {
 			if let Some(window) = app.get_webview_window("main") {
@@ -417,6 +566,8 @@ fn main() {
 		.invoke_handler(tauri::generate_handler![
 			session_state,
 			begin_sign_in,
+			await_sign_in,
+			has_pending_sign_in,
 			complete_sign_in,
 			take_pending_code,
 			sign_out
@@ -462,6 +613,35 @@ mod tests {
 		);
 		assert_eq!(callback_code("anthers://auth/callback"), None);
 		assert_eq!(callback_code("not a url"), None);
+	}
+
+	#[test]
+	fn a_publish_grant_carries_its_purpose_and_the_apps_handle() {
+		let url = authorize_url(
+			"https://anthers.org",
+			"abc123",
+			"alice.anthers.social",
+			"publish",
+		)
+		.unwrap();
+		let parsed = Url::parse(&url).unwrap();
+		let params: std::collections::HashMap<_, _> = parsed.query_pairs().into_owned().collect();
+		assert_eq!(params.get("challenge").map(String::as_str), Some("abc123"));
+		assert_eq!(
+			params.get("handle").map(String::as_str),
+			Some("alice.anthers.social")
+		);
+		assert_eq!(params.get("purpose").map(String::as_str), Some("publish"));
+	}
+
+	#[test]
+	fn a_sign_in_does_not_claim_a_purpose_or_a_handle_it_does_not_have() {
+		let url = authorize_url("https://anthers.org", "abc123", "", "login").unwrap();
+		let parsed = Url::parse(&url).unwrap();
+		let params: std::collections::HashMap<_, _> = parsed.query_pairs().into_owned().collect();
+		assert_eq!(params.get("challenge").map(String::as_str), Some("abc123"));
+		assert!(!params.contains_key("purpose"));
+		assert!(!params.contains_key("handle"));
 	}
 
 	#[test]
