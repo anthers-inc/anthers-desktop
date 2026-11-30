@@ -233,10 +233,7 @@ async fn enroll(
 	)
 	.await?;
 	if !res.status().is_success() {
-		return Err(format!(
-			"Anthers refused the request ({})",
-			res.status()
-		));
+		return Err(format!("Anthers refused the request ({})", res.status()));
 	}
 
 	// Only store the enrolment once the server has accepted its challenge, so a failed
