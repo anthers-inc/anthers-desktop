@@ -142,8 +142,8 @@ export function agreedVersion(read: (path: string) => string, label: string): st
 
 /**
  * This promote's target: the pin when there is one, otherwise the next calver number.
- * 🚨 A pin is also how the calver line *starts* — the fields carried `0.1.0` from the
- * Studio era, and no arithmetic on a semver value can produce a date. Every release
+ * 🚨 A pin is also how the calver line *starts* — the fields carried `0.1.0` from
+ * before the calver line began, and no arithmetic on a semver value can produce a date. Every release
  * after the first is computed, never typed.
  */
 function targetFor(committed: string, pinned?: string): string {

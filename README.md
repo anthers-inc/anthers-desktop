@@ -81,8 +81,8 @@ Override either with `ANTHERS_API_BASE` at build time.
 
 The desktop shell's own architecture, the auth design and the decisions behind the
 window live here and on the wiki's codebase page (**80.00 The Codebase**) and the
-Anthers Desktop lane of the roadmap — the older `42.06 Creator Studio Architecture`
-pointer in this README outlived the vault reorganization that dissolved that page.
+Anthers Desktop lane of the roadmap — an older link in this README outlived the vault
+reorganization that dissolved the page it pointed at.
 
 ## Why the window isn't just pointed at anthers.org
 

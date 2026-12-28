@@ -69,7 +69,7 @@ describe("bumpPlan", () => {
 		});
 	});
 
-	// The one crossing of a scheme line: the fields carried 0.1.0 from the Studio era,
+	// The one crossing of a scheme line: the fields carried 0.1.0 before the calver line,
 	// and a date cannot be computed from a semver value. The first calver release names
 	// itself, and everything after it is arithmetic.
 	it("starts the calver line from a semver HEAD when pinned", () => {
