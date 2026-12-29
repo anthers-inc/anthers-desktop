@@ -471,8 +471,8 @@ fn sign_out(store: tauri::State<'_, TokenStore>) {
 /// is exactly what bearer auth makes it, so the objection no longer bites. The plugin
 /// is still used in Rust for the two pre-auth enrolment calls, which have no token to
 /// present and must not depend on the allowlist. Moving all traffic onto the plugin
-/// stays a live option; it needs `@tauri-apps/plugin-http` inside `studio-web` and a
-/// binary-body story for multipart uploads, so it is not worth doing blind.
+/// stays a live option; it needs `@tauri-apps/plugin-http` inside the Creator side's
+/// webview and a binary-body story for multipart uploads, so it is not worth doing blind.
 fn initialization_script(api_base: &str, token: Option<&str>) -> String {
 	let token_literal = match token {
 		Some(t) => serde_json::to_string(t).unwrap_or_else(|_| "null".into()),
