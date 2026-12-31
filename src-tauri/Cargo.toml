@@ -12,8 +12,9 @@ tauri-build = { version = "^2.0.0", features = [] }
 [dependencies]
 tauri = { version = "^2.0.0", features = [] }
 # The API transport. Fetching from Rust rather than the webview means CORS never
-# applies and the session token need not be readable from JS.
-tauri-plugin-http = "^2.0.0"
+# applies and the session token never enters JS. `stream` lets a request body be sent in
+# chunks, which is what reports upload progress as bytes.
+tauri-plugin-http = { version = "^2.0.0", features = ["stream"] }
 # Delivers the `anthers://auth/callback?code=…` handoff back from the system browser.
 tauri-plugin-deep-link = "^2.0.0"
 # The whole-app updater: checks the release channel, applies at restart.
@@ -29,8 +30,14 @@ serde_json = "1.0"
 # PKCE: a random verifier and its SHA-256 challenge.
 getrandom = "0.2"
 sha2 = "0.10"
+# The native transport streams a body in chunks, so it needs a Stream combinator.
+futures-util = "0.3"
+# Binary request bodies cross the webview IPC as base64 text; the crate is already in
+# the dependency tree through reqwest, named here because this crate decodes directly.
+base64 = "0.22"
 # The enrollment poll waits between requests, which the async command needs a timer for.
-tokio = { version = "1", features = ["time"] }
+# The transport also needs cancellation channels, and the tests need a local runtime.
+tokio = { version = "1", features = ["time", "sync", "macros", "rt", "net", "io-util"] }
 # Token at rest in the OS keychain (Secret Service / Keychain / Credential Manager)
 # rather than a plaintext file. See the note in main.rs.
 keyring = { version = "3", features = ["apple-native", "windows-native", "sync-secret-service"] }

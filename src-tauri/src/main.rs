@@ -35,13 +35,20 @@
 //! ## How the webview learns any of this
 //!
 //! `initialization_script` runs before any app JS, defining
-//! `globalThis.__ANTHERS_DESKTOP__` = `{ apiBaseUrl, getToken(), fetch }` — the seam
-//! `apiFetch()` in `@anthers/web-shared` already reads. `fetch` is routed through
-//! `tauri-plugin-http`, so requests leave from Rust and CORS never applies.
+//! `globalThis.__ANTHERS_NATIVE__` = `{ platform: "desktop", apiBaseUrl, fetch, clearSession }`
+//! (also aliased as `__ANTHERS_DESKTOP__`) — the seam `nativeRuntime()` in
+//! `@anthers/web-shared` reads. The session token is never part of that runtime and never
+//! enters JavaScript: there is no `getToken` or `setToken`. `fetch` forwards every API
+//! request and upload to the `native_transport` command, which sends it from Rust through
+//! `tauri-plugin-http`, attaches the bearer itself only when the target origin is the API
+//! origin, refuses a `"session"` request to any other origin, and reports upload progress
+//! over a channel. `clearSession` forgets the shell's stored credential on sign-out.
 
 mod token;
+mod transport;
 mod updates;
 
+use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 
 use serde::Serialize;
@@ -103,10 +110,11 @@ struct PendingEnrollment(Mutex<Option<Pending>>);
 #[derive(Default)]
 struct PendingCode(Mutex<Option<String>>);
 
+/// What the app knows at boot: the API it talks to. The session stays in the shell — the
+/// token is never returned here.
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct SessionState {
-	token: Option<String>,
 	api_base_url: String,
 }
 
@@ -205,11 +213,10 @@ fn handle_urls<R: Runtime, S: AsRef<str>>(app: &AppHandle<R>, raws: &[S]) {
 
 // ─── Commands ────────────────────────────────────────────────────────────────
 
-/// What the app knows at boot: the stored token (if any) and which API to talk to.
+/// What the app knows at boot: the API it talks to.
 #[tauri::command]
-fn session_state(store: tauri::State<'_, TokenStore>) -> SessionState {
+fn session_state() -> SessionState {
 	SessionState {
-		token: store.load(),
 		api_base_url: api_base_url(),
 	}
 }
@@ -343,18 +350,21 @@ async fn exchange_code(
 		.text()
 		.await
 		.map_err(|e| format!("Unexpected reply from Anthers: {e}"))?;
+	sign_in_from_body(store, &text)
+}
+
+/// Take the session token out of the exchange reply and store it natively, reporting only
+/// whether it will persist. The token never crosses back into JavaScript.
+fn sign_in_from_body(store: &TokenStore, text: &str) -> Result<SignInResult, String> {
 	let body: serde_json::Value =
-		serde_json::from_str(&text).map_err(|e| format!("Unexpected reply from Anthers: {e}"))?;
+		serde_json::from_str(text).map_err(|e| format!("Unexpected reply from Anthers: {e}"))?;
 	let token = body
 		.get("token")
 		.and_then(|t| t.as_str())
 		.ok_or("Anthers did not return a session.")?;
 
 	let persistence = store.save(token);
-	Ok(SignInResult {
-		token: token.to_string(),
-		persistence,
-	})
+	Ok(SignInResult { persistence })
 }
 
 /// The browser handoff's step 4: the callback code that arrived over `anthers://`.
@@ -436,10 +446,10 @@ fn has_pending_sign_in(pending: tauri::State<'_, PendingEnrollment>) -> bool {
 	pending.0.lock().map(|slot| slot.is_some()).unwrap_or(false)
 }
 
+/// What a sign-in answers the webview: only how persistent the session is, never the token.
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct SignInResult {
-	token: String,
 	persistence: Persistence,
 }
 
@@ -451,50 +461,123 @@ fn take_pending_code(pending: tauri::State<'_, PendingCode>) -> Option<String> {
 
 /// Forget the local credential. The server-side session is ended separately by the
 /// app's own sign-out call, but this must succeed regardless — a network failure
-/// should never leave a usable token sitting on the machine.
+/// should never leave a usable token sitting on the machine. This is what the injected
+/// runtime's `clearSession()` invokes.
 #[tauri::command]
 fn sign_out(store: tauri::State<'_, TokenStore>) {
 	store.clear();
 }
 
+// ─── Native transport ────────────────────────────────────────────────────────
+
+/// The cancellation handles for transport requests in flight, keyed by the caller's id.
+#[derive(Default)]
+struct Cancellations(Mutex<CancellationState>);
+
+#[derive(Default)]
+struct CancellationState {
+	pending: HashMap<u32, tokio::sync::oneshot::Sender<()>>,
+	aborted: HashSet<u32>,
+}
+
+impl Cancellations {
+	/// Register a request before it starts. If its abort arrived first, the receiver is
+	/// already fired.
+	fn register(&self, id: u32) -> tokio::sync::oneshot::Receiver<()> {
+		let (sender, receiver) = tokio::sync::oneshot::channel();
+		if let Ok(mut state) = self.0.lock() {
+			if state.aborted.remove(&id) {
+				let _ = sender.send(());
+			} else {
+				state.pending.insert(id, sender);
+			}
+		}
+		receiver
+	}
+
+	fn abort(&self, id: u32) {
+		if let Ok(mut state) = self.0.lock() {
+			if let Some(sender) = state.pending.remove(&id) {
+				let _ = sender.send(());
+			} else {
+				state.aborted.insert(id);
+			}
+		}
+	}
+
+	fn finish(&self, id: u32) {
+		if let Ok(mut state) = self.0.lock() {
+			state.pending.remove(&id);
+			state.aborted.remove(&id);
+		}
+	}
+}
+
+/// Removes a request's cancellation entry however the command ends.
+struct CancellationGuard<'a> {
+	cancellations: &'a Cancellations,
+	id: u32,
+}
+
+impl Drop for CancellationGuard<'_> {
+	fn drop(&mut self) {
+		self.cancellations.finish(self.id);
+	}
+}
+
+/// Perform one request through the shell's native HTTP client.
+///
+/// The bearer is attached here from the token store, and only when the request asks for the
+/// session AND its origin is the shell's API origin; anything else asking for the session is
+/// refused before it is sent. A 4xx/5xx answer resolves like any other; only network, TLS,
+/// timeout, abort (and a refused or malformed request) reject.
+#[tauri::command]
+async fn native_transport(
+	webview: tauri::Webview,
+	store: tauri::State<'_, TokenStore>,
+	cancellations: tauri::State<'_, Cancellations>,
+	request: transport::TransportRequest,
+	on_progress: Option<tauri::ipc::JavaScriptChannelId>,
+) -> Result<tauri::ipc::Response, String> {
+	let base = api_base_url();
+	let token = match request.auth {
+		transport::AuthMode::Session => store.load(),
+		transport::AuthMode::None => None,
+	};
+	let progress: Option<tauri::ipc::Channel<transport::UploadProgress>> =
+		on_progress.map(|channel| channel.channel_on(webview.clone()));
+	let cancel = cancellations.register(request.id);
+	let _guard = CancellationGuard {
+		cancellations: cancellations.inner(),
+		id: request.id,
+	};
+	let response = transport::execute(request, &base, token.as_deref(), Some(cancel), progress)
+		.await
+		.map_err(|error| error.to_string())?;
+	let encoded = transport::encode_ipc_response(&response)?;
+	Ok(tauri::ipc::Response::new(encoded))
+}
+
+/// Cancel a `native_transport` request in flight by the id it was given.
+#[tauri::command]
+fn native_transport_abort(cancellations: tauri::State<'_, Cancellations>, id: u32) {
+	cancellations.abort(id);
+}
+
 // ─── Entry ───────────────────────────────────────────────────────────────────
 
-/// Script evaluated before any app JS, defining the seam `@anthers/web-shared`'s
-/// `apiFetch()` reads. The token is injected at boot and refreshed by the app after
-/// enrolment via `__ANTHERS_DESKTOP__.setToken`.
-///
-/// No `fetch` is supplied, so `apiFetch()` uses the webview's own — a plain
-/// cross-origin request from `tauri://localhost` carrying a bearer header and NO
-/// cookie, which the API's CORS allowlist admits. 42.06 preferred routing everything
-/// through `tauri-plugin-http` (fetch from Rust, CORS never applies); the objection it
-/// raised to the CORS route was that it could only ever be *non-credentialed* — which
-/// is exactly what bearer auth makes it, so the objection no longer bites. The plugin
-/// is still used in Rust for the two pre-auth enrolment calls, which have no token to
-/// present and must not depend on the allowlist. Moving all traffic onto the plugin
-/// stays a live option; it needs `@tauri-apps/plugin-http` inside the Creator side's
-/// webview and a binary-body story for multipart uploads, so it is not worth doing blind.
-fn initialization_script(api_base: &str, token: Option<&str>) -> String {
-	let token_literal = match token {
-		Some(t) => serde_json::to_string(t).unwrap_or_else(|_| "null".into()),
-		None => "null".into(),
-	};
-	format!(
-		r#"(() => {{
-	let token = {token_literal};
-	globalThis.__ANTHERS_DESKTOP__ = {{
-		apiBaseUrl: {api_base},
-		getToken: () => token,
-		setToken: (t) => {{ token = t; }},
-	}};
-}})();"#,
-		token_literal = token_literal,
-		api_base = serde_json::to_string(api_base).unwrap_or_else(|_| "\"\"".into()),
-	)
+/// Script evaluated before any app JS, defining the seam `nativeRuntime()` in
+/// `@anthers/web-shared` reads. The runtime carries the API origin, the native `fetch`
+/// transport and `clearSession`; it has no token accessor, and the session stays in Rust.
+fn initialization_script(api_base: &str) -> String {
+	let base_literal = serde_json::to_string(api_base).unwrap_or_else(|_| "\"\"".into());
+	include_str!("runtime.js").replacen("__ANTHERS_API_BASE_URL__", &base_literal, 1)
 }
 
 fn main() {
 	let store = TokenStore::default();
-	let token = store.load();
+	// Warm the store at boot so the first transport request does not block on the keychain.
+	let _ = store.load();
 	let api_base = api_base_url();
 
 	tauri::Builder::default()
@@ -519,9 +602,10 @@ fn main() {
 		.manage(store)
 		.manage(PendingEnrollment::default())
 		.manage(PendingCode::default())
+		.manage(Cancellations::default())
 		.setup(move |app| {
 			if let Some(window) = app.get_webview_window("main") {
-				let _ = window.eval(initialization_script(&api_base, token.as_deref()));
+				let _ = window.eval(initialization_script(&api_base));
 			}
 
 			// In dev there is no installed bundle to own the scheme, so bind it to the
@@ -567,7 +651,9 @@ fn main() {
 			has_pending_sign_in,
 			complete_sign_in,
 			take_pending_code,
-			sign_out
+			sign_out,
+			native_transport,
+			native_transport_abort
 		])
 		.run(tauri::generate_context!())
 		.expect("error while running Anthers");
@@ -578,6 +664,44 @@ fn main() {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn a_sign_in_stores_the_token_natively_and_returns_no_token_to_javascript() {
+		let store = TokenStore::default();
+		let result = sign_in_from_body(&store, r#"{"token":"FAKE-EXAMPLE-session-token"}"#)
+			.expect("valid exchange reply");
+		let serialized = serde_json::to_value(&result).expect("serializable result");
+		assert!(
+			serialized.get("token").is_none(),
+			"the sign-in result must not carry the token"
+		);
+		assert!(serialized["persistence"].is_string());
+		assert_eq!(store.load().as_deref(), Some("FAKE-EXAMPLE-session-token"));
+		store.clear();
+		assert_eq!(store.load(), None);
+		assert!(sign_in_from_body(&store, r#"{"persistence":"keychain"}"#).is_err());
+	}
+
+	#[test]
+	fn the_session_state_does_not_hand_a_token_to_javascript() {
+		let state = SessionState {
+			api_base_url: "https://anthers.org".into(),
+		};
+		let serialized = serde_json::to_value(&state).unwrap();
+		assert!(serialized.get("token").is_none());
+		assert_eq!(serialized["apiBaseUrl"], "https://anthers.org");
+	}
+
+	#[test]
+	fn the_injected_runtime_has_a_native_transport_and_no_token_accessor() {
+		let script = initialization_script("https://anthers.org");
+		assert!(script.contains("__ANTHERS_NATIVE__"));
+		assert!(script.contains("https://anthers.org"));
+		assert!(script.contains("clearSession"));
+		assert!(!script.contains("getToken"));
+		assert!(!script.contains("setToken"));
+		assert!(!script.contains("__ANTHERS_API_BASE_URL__"));
+	}
 
 	#[test]
 	fn callback_code_reads_the_query_from_a_standard_callback_url() {

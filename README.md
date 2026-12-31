@@ -130,15 +130,21 @@ when it starts it, the page starts the grant for that account, and the browser s
 identity server's consent. The callback mints the code the app redeems, and the app stays signed
 in and re-reads its publishing state without reloading the window.
 
-The webview learns all of this from an `initialization_script` that defines
-`globalThis.__ANTHERS_DESKTOP__` before any app JS — the seam `apiFetch()` in
-`@anthers/web-shared` already reads.
+The shell keeps that token in Rust and never hands it to JavaScript. The
+`initialization_script` defines `globalThis.__ANTHERS_NATIVE__` before any app JS — the
+seam `nativeRuntime()` in `@anthers/web-shared` reads — carrying `platform: "desktop"`,
+`apiBaseUrl`, a native `fetch` transport and `clearSession`, with no `getToken` or
+`setToken`. Every API request and upload goes through that transport: the shell sends it
+from Rust, attaches the bearer itself only when the target origin is its API origin,
+refuses a `"session"` request to any other origin, and resolves every HTTP status
+including 4xx and 5xx. The older `__ANTHERS_DESKTOP__` name aliases the same runtime.
 
 ### Token at rest
 
 The OS keychain (Secret Service / Keychain / Credential Manager), not a file. A
 plaintext `tauri-plugin-store` JSON is readable by anything running as the user, and
-this is a full session credential with a 30-day life.
+this is a full session credential with a 30-day life. Only the Rust side ever reads it;
+the injected runtime has no token accessor and the web client never carries the bearer.
 
 **When no keychain is available** — a bare WM, a container, some CI — the token is
 held in memory for the life of the process and the UI says so. Losing a session across
@@ -283,6 +289,8 @@ installation, and a single key would make them one compromise wide.
 ```
 src-tauri/
   src/main.rs      Shell: deep-link handling, the sign-in commands, runtime injection
+  src/runtime.js   The runtime injected into the webview; carries no token accessor
+  src/transport.rs Native HTTP transport: bearer rules, multipart, progress and abort
   src/token.rs     Keychain-backed token store, with an honest in-memory fallback
   tauri.conf.json  Window, bundle targets, icons, the anthers:// scheme
   capabilities/    Webview permissions — deliberately minimal
