@@ -101,12 +101,12 @@ mod tests {
 		// the clear() at the end; on a box with no Secret Service provider the save
 		// reports MemoryOnly and the same assertions hold.
 		let store = TokenStore::default();
-		let persistence = store.save("a test token");
+		let persistence = store.save("EXAMPLE-a-test-token");
 		assert!(matches!(
 			persistence,
 			Persistence::Keychain | Persistence::MemoryOnly
 		));
-		assert_eq!(store.load().as_deref(), Some("a test token"));
+		assert_eq!(store.load().as_deref(), Some("EXAMPLE-a-test-token"));
 		store.clear();
 		assert_eq!(store.load(), None);
 	}
