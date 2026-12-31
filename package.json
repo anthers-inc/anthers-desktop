@@ -1,7 +1,7 @@
 {
 	"name": "anthers-desktop",
 	"private": true,
-	"version": "2026.12.2",
+	"version": "2026.12.3",
 	"license": "Apache-2.0",
 	"anthersWeb": "v2026.12.12",
 	"description": "Anthers \u2014 Tauri desktop shell bundling the whole Anthers web app",
