@@ -43,7 +43,7 @@ dependencies = [
 
 [[package]]
 name = "anthers-desktop"
-version = "2026.12.2"
+version = "2026.12.3"
 dependencies = [
  "base64 0.22.1",
  "futures-util",
