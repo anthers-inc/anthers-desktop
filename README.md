@@ -29,11 +29,12 @@ source that works:
 2. **A sibling `../Anthers` checkout** — built on demand. The local-dev path, and what
    keeps working across two repositories cheap: iterating on the web app and the shell
    together stays `build web → run desktop`, with no publish step in between.
-3. **The pinned release asset** — downloaded from the platform's releases. What CI and a
+3. **The pinned release asset**: downloaded from the platform's releases. What CI and a
    clean machine use. The pin is `anthersWeb` in `package.json`, naming a promoted
-   platform release tag (`v2026.10.23`) — the build production is verified live on;
+   platform release tag that is signature-verified at build time. Read the current tag
+   from `package.json` rather than here, so this section stays true across promotes;
    there is no separate web-release ceremony. `ANTHERS_WEB_SOURCE=asset` forces this
-   source where a sibling checkout also exists — which is how the pin itself is exercised.
+   source where a sibling checkout also exists, which is how the pin itself is exercised.
 
 🚨 **Why a release asset and not a package on GitHub Packages**, which is the obvious
 choice and the wrong one: GitHub's documentation says *"You need an access token to
@@ -292,6 +293,7 @@ src-tauri/
   src/runtime.js   The runtime injected into the webview; carries no token accessor
   src/transport.rs Native HTTP transport: bearer rules, multipart, progress and abort
   src/token.rs     Keychain-backed token store, with an honest in-memory fallback
+  src/updates.rs   Silent startup updater for signed releases
   tauri.conf.json  Window, bundle targets, icons, the anthers:// scheme
   capabilities/    Webview permissions — deliberately minimal
 icons/             Packaging icons, cut by `bunx tauri icon` from the platform's
